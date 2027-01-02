@@ -34,14 +34,22 @@ enum {
     SHENG_MAX_IDENTITIES = 5u,
 };
 
-static inline uint32_t sheng_sks_lockout_state(bool queried, uint32_t aks_flags, uint64_t backoff,
+/* A finger cannot unlock the login keychain: only the password can, and loginwindow passes it on when the
+ * user signs in. So a finger counts only while its user's own session has the console, which the password
+ * opened. The software keybag says "unlocked since boot" from the start and cannot tell the two apart. */
+static inline bool sheng_password_was_given(bool console_known, uint32_t console_uid, uint32_t uid)
+{
+    return console_known && uid != 0u && console_uid == uid;
+}
+
+static inline uint32_t sheng_sks_lockout_state(bool queried, uint32_t aks_flags, bool password_given, uint64_t backoff,
                                                bool bio_locked_out, bool unlock_enabled,
                                                bool apple_pay_enabled)
 {
     if (!queried || (aks_flags & SHENG_AKS_FLAG_NO_PIN) != 0u) {
         return SHENG_SKS_UNAVAILABLE;
     }
-    if ((aks_flags & SHENG_AKS_FLAG_BEEN_UNLOCKED) == 0u) {
+    if ((aks_flags & SHENG_AKS_FLAG_BEEN_UNLOCKED) == 0u || !password_given) {
         return SHENG_SKS_BEFORE_FIRST;
     }
     bool passcode_locked = (backoff != 0u) || ((aks_flags & SHENG_AKS_FLAG_THRESHOLD) != 0u);

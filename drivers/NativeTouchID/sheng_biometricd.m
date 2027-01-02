@@ -9,6 +9,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
@@ -121,6 +122,15 @@ static uint32_t sheng_owner_uid(void)
     unsigned long v = strtoul(buf, &end, 10);
     if (errno || end == buf || v == 0 || v > 0xfffffffeUL) return SHENG_TOUCHID_UID_FALLBACK;
     return (uint32_t)v;
+}
+
+static bool sheng_user_gave_password(uint32_t uid)
+{
+    uid_t console = 0;
+    CFStringRef name = SCDynamicStoreCopyConsoleUser(NULL, &console, NULL);
+    bool known = name != NULL;
+    if (name) CFRelease(name);
+    return sheng_password_was_given(known, (uint32_t)console, uid);
 }
 
 static pthread_mutex_t gDisplayLock = PTHREAD_MUTEX_INITIALIZER;
@@ -882,8 +892,8 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 
 - (int)performGetSKSLockStateCommand:(uint32_t)uid outState:(uint32_t *)outState
 {
-    (void)uid;
     struct sheng_aks_readout aks = sheng_aks_query();
+    bool passwordGiven = sheng_user_gave_password(uid ? uid : [self shengUserID]);
     BOOL lockedOut = NO;
     @synchronized (self) {
         if (aks.ok && (aks.flags & SHENG_AKS_FLAG_LOCKED) == 0 &&
@@ -896,7 +906,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     }
     bool unlockEnabled = _userUnlockEnabled && _sysUnlockEnabled && _sysBiometryEnabled;
     bool applePayEnabled = _userApplePayEnabled && _sysBiometryEnabled;
-    uint32_t state = sheng_sks_lockout_state(aks.ok, aks.flags, aks.backoff, lockedOut,
+    uint32_t state = sheng_sks_lockout_state(aks.ok, aks.flags, passwordGiven, aks.backoff, lockedOut,
                                              unlockEnabled, applePayEnabled);
     if (outState) *outState = state;
     return 0;
@@ -1548,6 +1558,13 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 
     dispatch_async(_hwQueue, ^{
         if (atomic_load(&_activeSeq) != seq) return;
+        /* At the login page the sensor is left alone. Answering "no match" instead could make the page ask
+         * again at once; its request ends when the password is used. */
+        if (!sheng_user_gave_password(uid)) {
+            TLOG("match waits for the password uid=%u unlock=%d", uid, forUnlock ? 1 : 0);
+            while (atomic_load(&_activeSeq) == seq && !sheng_user_gave_password(uid)) usleep(250000);
+            if (atomic_load(&_activeSeq) != seq) return;
+        }
         int lock_rc = 0;
         uint32_t enrolled = 0;
         int32_t ta_status = -1;
@@ -1769,7 +1786,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                     uint8_t uuidBytes[16];
                     memset(uuidBytes, 0, sizeof(uuidBytes));
                     if (ident.uuid) [ident.uuid getUUIDBytes:uuidBytes];
-                    BOOL allowed = (ident != nil) &&
+                    BOOL allowed = (ident != nil) && sheng_user_gave_password(uid) &&
                         sheng_selected_blob_allows(selectedBlob, uid, ident.uuid);
                     if (!allowed) {
                         TLOG("match ignored uid=%u fid=%u identityFound=%d", uid, matched_fid, ident != nil);
@@ -2066,8 +2083,36 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 
 static NSXPCListener *gListener = nil;
 static ShengBiometricServer *gServer = nil;
+static SCDynamicStoreRef gConsoleStore = NULL;
 static dispatch_queue_t gListenerQueue = nil;
 static ShengDisplayDelegate *gDisplayDelegate = nil;
+
+/* Somebody signed in or out: what performGetSKSLockStateCommand answers has changed. */
+static void sheng_console_changed(SCDynamicStoreRef store, CFArrayRef keys, void *info)
+{
+    (void)store; (void)keys; (void)info;
+    TLOG("console user changed");
+    [gServer postGeneralLockoutStateNotification];
+}
+
+static void sheng_watch_console(void)
+{
+    gConsoleStore = SCDynamicStoreCreate(NULL, CFSTR("sheng-biometricd"), sheng_console_changed, NULL);
+    CFStringRef key = gConsoleStore ? SCDynamicStoreKeyCreateConsoleUser(NULL) : NULL;
+    if (key) {
+        const void *value = key;
+        CFArrayRef keys = CFArrayCreate(NULL, &value, 1, &kCFTypeArrayCallBacks);
+        if (keys && SCDynamicStoreSetNotificationKeys(gConsoleStore, keys, NULL) &&
+            SCDynamicStoreSetDispatchQueue(gConsoleStore, dispatch_get_main_queue())) {
+            CFRelease(keys);
+            CFRelease(key);
+            return;
+        }
+        if (keys) CFRelease(keys);
+        CFRelease(key);
+    }
+    TERR("cannot watch the console user");
+}
 
 int main(int argc, char **argv)
 {
@@ -2099,6 +2144,7 @@ int main(int argc, char **argv)
         if ([gListener respondsToSelector:@selector(_setQueue:)] && gListenerQueue)
             [gListener _setQueue:gListenerQueue];
         [gListener resume];
+        sheng_watch_console();
         TLOG("Mesa Touch ID XPC listener active on com.apple.biometrickitd");
         TRACE("listener active on com.apple.biometrickitd");
 

@@ -36,3 +36,24 @@ part of this architecture.
 The kernel-side FPC1020 probe, TA firmware staging and `ShengFingerprint.h`
 control interface live in `UniXNU-sheng`. Proprietary firmware blobs are never
 committed to this repository.
+
+## liuqin (Xiaomi Pad 6 Pro)
+
+From PR #47 by Dimerry. The kernel argument `fingerprint=1` in `board.toml` turns it on; without it the sensor stays off. `fp-rpmb=0` also refuses every write to the
+RPMB, and then no finger can be enrolled.
+
+- **What is stored where.** The templates are a file of macOS, `/var/db/sheng-fp/db.bin`, wrapped by the secure world. Android's own
+  templates are in Android's data and are not touched. To enrol a finger the FPC program asks for a token of Gatekeeper, so the first
+  enrolment makes a random credential under the user number `0x600001f5`, beside Android's; Gatekeeper keeps its record of it in the
+  RPMB, which survives erasing and flashing. Nothing here removes it.
+- **What may write.** Only the two Gatekeeper commands of an enrolment (`package/FingerprintRpmb.h`). Starting, matching and
+  unlocking read at most.
+- **Reading it.** `sysctl -n kern.unixnu_fingerprint` ends with `rpmb= reads= writes= refused= stopped=`.
+- **Password first.** A finger counts only while its user's session has the console, so the first sign-in after a start or a log-out
+  takes the password, as on a Mac. The password is what unlocks the login keychain; the software keybag always says "unlocked since
+  boot", so the daemon asks for the console user instead. Test 0.6.0 let a finger sign in after a restart, and CommCenter then asked
+  for the login keychain.
+- **Security.** After a match the kernel tells the lock screen for 30 seconds that the session may be unlocked. There is no Secure
+  Enclave behind it: whoever is root in macOS can do the same without a finger.
+- **Seen on the tablet.** Enrolling and unlocking work on the owner's 12 GB CSOT tablet (test 0.6.0, 2027-01-02, the owner's report); a finger
+  that was not enrolled is refused. Not checked: the lid, "password first", and Android's own fingerprint and passcode afterwards.

@@ -24,6 +24,7 @@ run(
     '-F' + str(source / 'stubs'),
     '-framework', 'Foundation',
     '-framework', 'IOKit',
+    '-framework', 'SystemConfiguration',
     '-framework', 'BiometricSupport',
     '-framework', 'BiometricKit',
     '-framework', 'CoreGraphics',
